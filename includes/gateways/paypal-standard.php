@@ -208,47 +208,36 @@ function edd_process_paypal_ipn() {
 	if ( is_wp_error( $body ) ) {
 		edd_paypal_finish_ipn( $body );
 	}
-	$data = edd_paypal_parse_ipn( $body );
-	if ( is_wp_error( $data ) ) {
-		edd_paypal_finish_ipn( $data );
+	$encoded_data_array = edd_paypal_parse_ipn( $body );
+	if ( is_wp_error( $encoded_data_array ) ) {
+		edd_paypal_finish_ipn( $encoded_data_array );
 	}
-	$payment_id = edd_paypal_find_ipn_payment( $data );
-	if ( is_wp_error( $payment_id ) ) {
-		edd_paypal_finish_ipn( $payment_id );
-	}
-	$mode = edd_paypal_get_ipn_mode( $data, $payment_id );
-	if ( is_wp_error( $mode ) ) {
-		edd_paypal_finish_ipn( $mode );
-	}
+
+	$mode = edd_is_test_mode() ? 'test' : 'live';
 	$verified = edd_paypal_verify_ipn( $body, $mode );
 	if ( is_wp_error( $verified ) ) {
 		edd_paypal_finish_ipn( $verified );
 	}
 
-	$data += [ 'txn_type' => '', 'payment_status' => '' ];
-	$status = strtolower( $data['payment_status'] );
-	$is_refund = in_array( $status, [ 'refunded', 'reversed' ], true );
-	$is_standard = in_array( $data['txn_type'], [ 'web_accept', 'cart' ], true ) || $is_refund;
-	// Validate before extension hooks; public handlers also protect direct calls.
-	if ( $is_standard && in_array( $status, [ 'completed', 'pending', 'refunded', 'reversed' ], true ) ) {
-		$valid = edd_paypal_validate_ipn_payment( $data, $payment_id );
-		if ( is_wp_error( $valid ) ) {
-			edd_paypal_finish_ipn( $valid );
-		}
-	}
-	$hook = 'edd_paypal_' . $data['txn_type'];
-	if ( ! has_action( $hook ) ) {
-		$hook = 'edd_paypal_web_accept';
-	}
 	status_header( 200 );
-	try {
-		do_action( $hook, $data, $payment_id );
-	} catch ( Throwable $error ) {
-		edd_paypal_finish_ipn( new WP_Error( 'processing_unavailable', '', [ 'status' => 503 ] ) );
+	$defaults = array(
+		'txn_type'       => '',
+		'payment_status' => ''
+	);
+
+	$encoded_data_array = wp_parse_args( $encoded_data_array, $defaults );
+
+	$payment_id = isset( $encoded_data_array['custom'] ) ? absint( $encoded_data_array['custom'] ) : 0;
+
+	if ( has_action( 'edd_paypal_' . $encoded_data_array['txn_type'] ) ) {
+		// Allow PayPal IPN types to be processed separately
+		do_action( 'edd_paypal_' . $encoded_data_array['txn_type'], $encoded_data_array, $payment_id );
+	} else {
+		// Fallback to web accept just in case the txn_type isn't present
+		do_action( 'edd_paypal_web_accept', $encoded_data_array, $payment_id );
 	}
 	exit;
 }
-
 function edd_paypal_read_ipn_body(): string|WP_Error {
 	// The outer request may contain an encoded transport envelope; the IPN itself is limited separately.
 	$raw_body = file_get_contents( 'php://input', false, null, 0, 786433 );
@@ -300,45 +289,6 @@ function edd_paypal_parse_ipn( string $body ): array|WP_Error {
 	return $data;
 }
 
-function edd_paypal_find_ipn_payment( array $data ): int|WP_Error {
-	$payment_id = 0;
-	$is_refund = in_array( strtolower( $data['payment_status'] ?? '' ), [ 'refunded', 'reversed' ], true );
-	$is_standard_payment = in_array( $data['txn_type'] ?? '', [ 'cart', 'web_accept' ], true ) || $is_refund;
-	if ( isset( $data['custom'] ) ) {
-		if ( ! preg_match( '/\A[1-9][0-9]*\z/', $data['custom'] ) || strlen( $data['custom'] ) > strlen( (string) PHP_INT_MAX )
-			|| (string) (int) $data['custom'] !== $data['custom'] ) {
-			// Extensions may use their own custom reference; only Standard requires an EDD order ID.
-			return $is_standard_payment ? new WP_Error( 'invalid_payment_reference' ) : 0;
-		}
-		$payment_id = (int) $data['custom'];
-	}
-	if ( $is_refund ) {
-		$parent = $data['parent_txn_id'] ?? '';
-		$parent_payment = $parent !== '' ? edd_get_purchase_id_by_transaction_id( $parent ) : 0;
-		if ( $parent_payment && $payment_id && (int) $parent_payment !== $payment_id ) {
-			return new WP_Error( 'conflicting_payment_reference' );
-		}
-		$payment_id = $payment_id ?: (int) $parent_payment;
-	}
-	if ( $is_standard_payment && ! $payment_id ) {
-		return new WP_Error( 'missing_payment_reference' );
-	}
-	return $payment_id;
-}
-
-function edd_paypal_get_ipn_mode( array $data, int $payment_id ): string|WP_Error {
-	$mode = $payment_id ? edd_get_payment_meta( $payment_id, '_edd_payment_mode' ) : '';
-	if ( $mode === '' || $mode === false || $mode === null ) {
-		// Historical orders without mode may be verified against live only, never inferred as sandbox orders.
-		$mode = $payment_id ? 'live' : ( edd_is_test_mode() ? 'test' : 'live' );
-	}
-	if ( ! in_array( $mode, [ 'live', 'test' ], true )
-		|| ( isset( $data['test_ipn'] ) && $data['test_ipn'] !== ( $mode === 'test' ? '1' : '0' ) ) ) {
-		return new WP_Error( 'payment_mode_mismatch' );
-	}
-	return $mode;
-}
-
 function edd_paypal_verify_ipn( string $body, string $mode ): bool|WP_Error {
 	$url = $mode === 'test' ? 'https://ipnpb.sandbox.paypal.com/cgi-bin/webscr' : 'https://ipnpb.paypal.com/cgi-bin/webscr';
 	$response = wp_remote_post( $url, [
@@ -387,32 +337,50 @@ add_action( 'edd_verify_paypal_ipn', 'edd_process_paypal_ipn' );
  * @return void
  */
 function edd_process_paypal_web_accept_and_cart( $data, $payment_id ) {
-	$status = strtolower( $data['payment_status'] ?? '' );
-	$is_refund = in_array( $status, [ 'refunded', 'reversed' ], true );
-	if ( ! in_array( $data['txn_type'] ?? '', [ 'web_accept', 'cart' ], true ) && ! $is_refund ) {
+	if ( $data['txn_type'] != 'web_accept' && $data['txn_type'] != 'cart' && $data['payment_status'] != 'Refunded' ) {
 		return;
 	}
-	if ( ! in_array( $status, [ 'completed', 'pending', 'refunded', 'reversed' ], true ) ) {
+
+	if( empty( $payment_id ) ) {
 		return;
 	}
-	if ( $is_refund ) {
-		return edd_process_paypal_refund( $data, $payment_id );
+
+	// Collect payment details
+	$purchase_key   = isset( $data['invoice'] ) ? $data['invoice'] : $data['item_number'];
+	$paypal_amount  = $data['mc_gross'];
+	$payment_status = strtolower( $data['payment_status'] );
+	$currency_code  = strtolower( $data['mc_currency'] );
+	$business_email = isset( $data['business'] ) && is_email( $data['business'] ) ? trim( $data['business'] ) : trim( $data['receiver_email'] );
+	$payment_meta   = edd_get_payment_meta( $payment_id );
+
+
+	if ( edd_get_payment_gateway( $payment_id ) != 'paypal' ) {
+		return; // this isn't a PayPal standard IPN
 	}
-	$valid = edd_paypal_validate_ipn_payment( $data, $payment_id );
-	if ( is_wp_error( $valid ) ) {
-		return edd_paypal_log_ipn_error( $valid );
-	}
-	// Completed orders must not be changed by duplicates or late Pending notifications.
-	if ( in_array( get_post_status( $payment_id ), [ 'publish', 'refunded', 'revoked' ], true ) ) {
+
+	// Verify payment recipient
+	if ( strcasecmp( $business_email, trim( edd_get_option( 'paypal_email', false ) ) ) != 0 ) {
+		edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), sprintf( __( 'Invalid business email in IPN response. IPN data: %s', 'easy-digital-downloads' ), json_encode( $data ) ), $payment_id );
+		edd_update_payment_status( $payment_id, 'failed' );
+		edd_insert_payment_note( $payment_id, __( 'Payment failed due to invalid PayPal business email.', 'easy-digital-downloads' ) );
 		return;
 	}
-	$payment_meta = edd_get_payment_meta( $payment_id );
-	if ( ! edd_get_payment_user_email( $payment_id ) && is_email( $data['payer_email'] ?? '' ) ) {
+
+	// Verify payment currency
+	if ( $currency_code != strtolower( $payment_meta['currency'] ) ) {
+
+		edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), sprintf( __( 'Invalid currency in IPN response. IPN data: %s', 'easy-digital-downloads' ), json_encode( $data ) ), $payment_id );
+		edd_update_payment_status( $payment_id, 'failed' );
+		edd_insert_payment_note( $payment_id, __( 'Payment failed due to invalid currency in PayPal IPN.', 'easy-digital-downloads' ) );
+		return;
+	}
+
+	if ( ! edd_get_payment_user_email( $payment_id ) ) {
 
 		// This runs when a Buy Now purchase was made. It bypasses checkout so no personal info is collected until PayPal
 
 		// No email associated with purchase, so store from PayPal
-		edd_update_payment_meta( $payment_id, '_edd_payment_user_email', ( $data['payer_email'] ?? '' ) );
+		edd_update_payment_meta( $payment_id, '_edd_payment_user_email', $data['payer_email'] );
 
 		// Setup and store the customers's details
 		$address = array();
@@ -424,9 +392,9 @@ function edd_process_paypal_web_accept_and_cart( $data, $payment_id ) {
 
 		$user_info = array(
 			'id'         => '-1',
-			'email'      => sanitize_text_field( ( $data['payer_email'] ?? '' ) ),
-			'first_name' => sanitize_text_field( ( $data['first_name'] ?? '' ) ),
-			'last_name'  => sanitize_text_field( ( $data['last_name'] ?? '' ) ),
+			'email'      => sanitize_text_field( $data['payer_email'] ),
+			'first_name' => sanitize_text_field( $data['first_name'] ),
+			'last_name'  => sanitize_text_field( $data['last_name'] ),
 			'discount'   => '',
 			'address'    => $address
 		);
@@ -435,83 +403,113 @@ function edd_process_paypal_web_accept_and_cart( $data, $payment_id ) {
 		edd_update_payment_meta( $payment_id, '_edd_payment_meta', $payment_meta );
 	}
 
-	if ( $status === 'completed' ) {
-		$transaction_id = edd_get_payment_transaction_id( $payment_id );
-		if ( $transaction_id !== $data['txn_id'] && ! edd_set_payment_transaction_id( $payment_id, $data['txn_id'] ) ) {
-			return edd_paypal_log_ipn_error( new WP_Error( 'transaction_write_failed', '', [ 'status' => 503 ] ) );
-		}
-		edd_insert_payment_note( $payment_id, sprintf( __( 'PayPal Transaction ID: %s', 'easy-digital-downloads' ), $data['txn_id'] ) );
-		if ( ! edd_update_payment_status( $payment_id, 'publish' ) ) {
-			return edd_paypal_log_ipn_error( new WP_Error( 'payment_update_failed', '', [ 'status' => 503 ] ) );
-		}
-	} elseif ( isset( $data['pending_reason'] ) ) {
-		$note = '';
+	if ( $payment_status == 'refunded' || $payment_status == 'reversed' ) {
 
-		switch( strtolower( $data['pending_reason'] ) ) {
+		// Process a refund
+		edd_process_paypal_refund( $data, $payment_id );
 
-			case 'echeck' :
+	} else {
 
-				$note = __( 'Payment made via eCheck and will clear automatically in 5-8 days', 'easy-digital-downloads' );
-
-				break;
-
-			case 'address' :
-
-				$note = __( 'Payment requires a confirmed customer address and must be accepted manually through PayPal', 'easy-digital-downloads' );
-
-				break;
-
-			case 'intl' :
-
-				$note = __( 'Payment must be accepted manually through PayPal due to international account regulations', 'easy-digital-downloads' );
-
-				break;
-
-			case 'multi-currency' :
-
-				$note = __( 'Payment received in non-shop currency and must be accepted manually through PayPal', 'easy-digital-downloads' );
-
-				break;
-
-			case 'paymentreview' :
-			case 'regulatory_review' :
-
-				$note = __( 'Payment is being reviewed by PayPal staff as high-risk or in possible violation of government regulations', 'easy-digital-downloads' );
-
-				break;
-
-			case 'unilateral' :
-
-				$note = __( 'Payment was sent to non-confirmed or non-registered email address.', 'easy-digital-downloads' );
-
-				break;
-
-			case 'upgrade' :
-
-				$note = __( 'PayPal account must be upgraded before this payment can be accepted', 'easy-digital-downloads' );
-
-				break;
-
-			case 'verify' :
-
-				$note = __( 'PayPal account is not verified. Verify account in order to accept this payment', 'easy-digital-downloads' );
-
-				break;
-
-			case 'other' :
-
-				$note = __( 'Payment is pending for unknown reasons. Contact PayPal support for assistance', 'easy-digital-downloads' );
-
-				break;
-
+		if ( get_post_status( $payment_id ) == 'publish' ) {
+			return; // Only complete payments once
 		}
 
-		if( ! empty( $note ) ) {
+		// Retrieve the total purchase amount (before PayPal)
+		$payment_amount = edd_get_payment_amount( $payment_id );
 
-			edd_insert_payment_note( $payment_id, $note );
-
+		if ( number_format( (float) $paypal_amount, 2 ) < number_format( (float) $payment_amount, 2 ) ) {
+			// The prices don't match
+			edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), sprintf( __( 'Invalid payment amount in IPN response. IPN data: %s', 'easy-digital-downloads' ), json_encode( $data ) ), $payment_id );
+			edd_update_payment_status( $payment_id, 'failed' );
+			edd_insert_payment_note( $payment_id, __( 'Payment failed due to invalid amount in PayPal IPN.', 'easy-digital-downloads' ) );
+			return;
+		}
+		if ( $purchase_key != edd_get_payment_key( $payment_id ) ) {
+			// Purchase keys don't match
+			edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), sprintf( __( 'Invalid purchase key in IPN response. IPN data: %s', 'easy-digital-downloads' ), json_encode( $data ) ), $payment_id );
+			edd_update_payment_status( $payment_id, 'failed' );
+			edd_insert_payment_note( $payment_id, __( 'Payment failed due to invalid purchase key in PayPal IPN.', 'easy-digital-downloads' ) );
+			return;
 		}
 
+		if ( 'completed' == $payment_status || edd_is_test_mode() ) {
+
+			edd_insert_payment_note( $payment_id, sprintf( __( 'PayPal Transaction ID: %s', 'easy-digital-downloads' ) , $data['txn_id'] ) );
+			edd_set_payment_transaction_id( $payment_id, $data['txn_id'] );
+			edd_update_payment_status( $payment_id, 'publish' );
+
+		} else if ( 'pending' == $payment_status && isset( $data['pending_reason'] ) ) {
+
+			// Look for possible pending reasons, such as an echeck
+
+			$note = '';
+
+			switch( strtolower( $data['pending_reason'] ) ) {
+
+				case 'echeck' :
+
+					$note = __( 'Payment made via eCheck and will clear automatically in 5-8 days', 'easy-digital-downloads' );
+
+					break;
+
+				case 'address' :
+
+					$note = __( 'Payment requires a confirmed customer address and must be accepted manually through PayPal', 'easy-digital-downloads' );
+
+					break;
+
+				case 'intl' :
+
+					$note = __( 'Payment must be accepted manually through PayPal due to international account regulations', 'easy-digital-downloads' );
+
+					break;
+
+				case 'multi-currency' :
+
+					$note = __( 'Payment received in non-shop currency and must be accepted manually through PayPal', 'easy-digital-downloads' );
+
+					break;
+
+				case 'paymentreview' :
+				case 'regulatory_review' :
+
+					$note = __( 'Payment is being reviewed by PayPal staff as high-risk or in possible violation of government regulations', 'easy-digital-downloads' );
+
+					break;
+
+				case 'unilateral' :
+
+					$note = __( 'Payment was sent to non-confirmed or non-registered email address.', 'easy-digital-downloads' );
+
+					break;
+
+				case 'upgrade' :
+
+					$note = __( 'PayPal account must be upgraded before this payment can be accepted', 'easy-digital-downloads' );
+
+					break;
+
+				case 'verify' :
+
+					$note = __( 'PayPal account is not verified. Verify account in order to accept this payment', 'easy-digital-downloads' );
+
+					break;
+
+				case 'other' :
+
+					$note = __( 'Payment is pending for unknown reasons. Contact PayPal support for assistance', 'easy-digital-downloads' );
+
+					break;
+
+			}
+
+			if( ! empty( $note ) ) {
+
+				edd_insert_payment_note( $payment_id, $note );
+
+			}
+
+		}
 	}
 }
 add_action( 'edd_paypal_web_accept', 'edd_process_paypal_web_accept_and_cart', 10, 2 );
@@ -524,136 +522,30 @@ add_action( 'edd_paypal_web_accept', 'edd_process_paypal_web_accept_and_cart', 1
  * @return void
  */
 function edd_process_paypal_refund( $data, $payment_id = 0 ) {
-	if ( ! in_array( strtolower( $data['payment_status'] ?? '' ), [ 'refunded', 'reversed' ], true ) ) {
+
+	// Collect payment details
+
+	if( empty( $payment_id ) ) {
 		return;
 	}
-	$valid = edd_paypal_validate_ipn_payment( $data, $payment_id );
-	if ( is_wp_error( $valid ) ) {
-		return edd_paypal_log_ipn_error( $valid );
+
+	if ( get_post_status( $payment_id ) == 'refunded' ) {
+		return; // Only refund payments once
 	}
-	if ( get_post_status( $payment_id ) === 'refunded' ) {
-		return;
+
+	$payment_amount = edd_get_payment_amount( $payment_id );
+	$refund_amount  = $data['mc_gross'] * -1;
+
+	if ( number_format( (float) $refund_amount, 2 ) < number_format( (float) $payment_amount, 2 ) ) {
+
+		edd_insert_payment_note( $payment_id, sprintf( __( 'Partial PayPal refund processed: %s', 'easy-digital-downloads' ), $data['parent_txn_id'] ) );
+		return; // This is a partial refund
+
 	}
-	$currency = edd_get_payment_currency_code( $payment_id );
-	$decimals = edd_currency_decimal_filter( 2, $currency );
-	$refund_amount = -edd_paypal_amount_in_minor_units( $data['mc_gross'], $decimals );
-	$payment_amount = edd_paypal_get_payment_minor_units( $payment_id, $decimals );
-	if ( $refund_amount < $payment_amount ) {
-		edd_insert_payment_note( $payment_id, sprintf( __( 'Partial PayPal refund processed: %s', 'easy-digital-downloads' ), $data['txn_id'] ) );
-		return;
-	}
-	edd_insert_payment_note( $payment_id, sprintf( __( 'PayPal Payment #%s Refunded for reason: %s', 'easy-digital-downloads' ), $data['parent_txn_id'], sanitize_text_field( $data['reason_code'] ?? '' ) ) );
+
+	edd_insert_payment_note( $payment_id, sprintf( __( 'PayPal Payment #%s Refunded for reason: %s', 'easy-digital-downloads' ), $data['parent_txn_id'], $data['reason_code'] ) );
 	edd_insert_payment_note( $payment_id, sprintf( __( 'PayPal Refund Transaction ID: %s', 'easy-digital-downloads' ), $data['txn_id'] ) );
-	if ( ! edd_update_payment_status( $payment_id, 'refunded' ) ) {
-		return edd_paypal_log_ipn_error( new WP_Error( 'refund_update_failed', '', [ 'status' => 503 ] ) );
-	}
-}
-
-function edd_paypal_validate_ipn_payment( array $data, int $payment_id ): bool|WP_Error {
-	if ( ! $payment_id || get_post_type( $payment_id ) !== 'edd_payment' || edd_get_payment_gateway( $payment_id ) !== 'paypal' ) {
-		return new WP_Error( 'invalid_paypal_payment' );
-	}
-	foreach ( $data as $value ) {
-		if ( ! is_string( $value ) ) {
-			return new WP_Error( 'invalid_payment_fields' );
-		}
-	}
-	foreach ( [ 'payment_status', 'txn_id', 'mc_gross', 'mc_currency' ] as $field ) {
-		if ( ! isset( $data[ $field ] ) || $data[ $field ] === '' ) {
-			return new WP_Error( 'missing_payment_fields' );
-		}
-	}
-	if ( ! preg_match( '/\A[a-zA-Z0-9-]{1,64}\z/', $data['txn_id'] ) ) {
-		return new WP_Error( 'invalid_transaction_id' );
-	}
-	$mode = edd_paypal_get_ipn_mode( $data, $payment_id );
-	if ( is_wp_error( $mode ) ) {
-		return $mode;
-	}
-	$currency = edd_get_payment_currency_code( $payment_id );
-	if ( ! $currency || strcasecmp( $currency, $data['mc_currency'] ) !== 0 ) {
-		return new WP_Error( 'payment_currency_mismatch' );
-	}
-	$expected_recipient = trim( (string) edd_get_option( 'paypal_email', '' ) );
-	$business = trim( $data['business'] ?? '' );
-	$receiver = trim( $data['receiver_email'] ?? '' );
-	$is_refund = in_array( strtolower( $data['payment_status'] ), [ 'refunded', 'reversed' ], true );
-	// business can be the configured alias, while receiver_email is the account's primary email.
-	$recipient_required = ! $is_refund || $business !== '' || $receiver !== '';
-	$recipient_matches = $expected_recipient !== ''
-		&& ( strcasecmp( $business, $expected_recipient ) === 0 || strcasecmp( $receiver, $expected_recipient ) === 0 );
-	if ( $recipient_required && ! $recipient_matches ) {
-		return new WP_Error( 'payment_recipient_mismatch' );
-	}
-	$decimals = edd_currency_decimal_filter( 2, $currency );
-	$amount = edd_paypal_amount_in_minor_units( $data['mc_gross'], $decimals );
-	$expected_amount = edd_paypal_get_payment_minor_units( $payment_id, $decimals );
-	if ( is_wp_error( $amount ) || is_wp_error( $expected_amount ) ) {
-		return new WP_Error( 'invalid_payment_amount' );
-	}
-	if ( $is_refund ) {
-		return edd_paypal_validate_ipn_refund( $data, $payment_id, $amount, $expected_amount );
-	}
-	return edd_paypal_validate_ipn_purchase( $data, $payment_id, $amount, $expected_amount );
-}
-
-function edd_paypal_validate_ipn_purchase( array $data, int $payment_id, int $amount, int $expected_amount ): bool|WP_Error {
-	if ( $amount < 0 || $amount !== $expected_amount ) {
-		return new WP_Error( 'payment_amount_mismatch' );
-	}
-	$purchase_key = (string) edd_get_payment_key( $payment_id );
-	$received_key = $data['invoice'] ?? ( $data['item_number'] ?? '' );
-	if ( $purchase_key === '' || ! hash_equals( $purchase_key, $received_key ) ) {
-		return new WP_Error( 'payment_key_mismatch' );
-	}
-	$transaction_id = (string) edd_get_payment_transaction_id( $payment_id );
-	$transaction_payment = edd_get_purchase_id_by_transaction_id( $data['txn_id'] );
-	if ( ( $transaction_payment && (int) $transaction_payment !== (int) $payment_id )
-		|| ( $transaction_id !== '' && ! hash_equals( $transaction_id, $data['txn_id'] ) ) ) {
-		return new WP_Error( 'transaction_payment_mismatch' );
-	}
-	return true;
-}
-
-function edd_paypal_validate_ipn_refund( array $data, int $payment_id, int $amount, int $expected_amount ): bool|WP_Error {
-	$transaction_id = (string) edd_get_payment_transaction_id( $payment_id );
-	$parent = $data['parent_txn_id'] ?? '';
-	if ( $transaction_id === '' || $parent === '' || ! hash_equals( $transaction_id, $parent )
-		|| $amount >= 0 || -$amount > $expected_amount ) {
-		return new WP_Error( 'refund_payment_mismatch' );
-	}
-	return true;
-}
-
-function edd_paypal_get_payment_minor_units( int $payment_id, $decimals ): int|WP_Error {
-	$amount = edd_get_payment_meta( $payment_id, '_edd_payment_total' );
-	if ( $amount === '' || $amount === false || $amount === null ) {
-		$legacy = edd_get_payment_meta( $payment_id );
-		$amount = $legacy['amount'] ?? '';
-	}
-	// Older serialized metadata can contain a float; use its stored decimal representation without new arithmetic.
-	if ( is_float( $amount ) && is_finite( $amount ) ) {
-		$amount = (string) $amount;
-	}
-	return edd_paypal_amount_in_minor_units( $amount, $decimals );
-}
-
-function edd_paypal_amount_in_minor_units( $amount, $decimals ): int|WP_Error {
-	if ( ! is_int( $decimals ) || $decimals < 0 || $decimals > 6
-		|| ( ! is_string( $amount ) && ! is_int( $amount ) )
-		|| ! preg_match( '/\A(-?)([0-9]+)(?:\.([0-9]+))?\z/', (string) $amount, $parts ) ) {
-		return new WP_Error( 'invalid_decimal_amount' );
-	}
-	$fraction = $parts[3] ?? '';
-	if ( strlen( $fraction ) > $decimals && trim( substr( $fraction, $decimals ), '0' ) !== '' ) {
-		return new WP_Error( 'invalid_amount_precision' );
-	}
-	$units = ltrim( $parts[2] . str_pad( substr( $fraction, 0, $decimals ), $decimals, '0' ), '0' );
-	$maximum = (string) PHP_INT_MAX;
-	if ( strlen( $units ) > strlen( $maximum ) || ( strlen( $units ) === strlen( $maximum ) && strcmp( $units, $maximum ) > 0 ) ) {
-		return new WP_Error( 'amount_out_of_range' );
-	}
-	return $parts[1] === '-' ? -(int) $units : (int) $units;
+	edd_update_payment_status( $payment_id, 'refunded' );
 }
 
 /**
