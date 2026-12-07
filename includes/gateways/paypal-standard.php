@@ -203,12 +203,7 @@ function edd_process_paypal_ipn() {
 		return;
 	}
 
-	// Allow room for the transport envelope. Verify the original IPN bytes.
-	$raw_body = file_get_contents( 'php://input', false, null, 0, 786433 );
-	if ( ! is_string( $raw_body ) || strlen( $raw_body ) > 786432 ) {
-		status_header( $raw_body === false ? 503 : 413 );
-		exit;
-	}
+	$raw_body = file_get_contents( 'php://input' );
 	$body = apply_filters( 'edd_paypal_ipn_body', null, $raw_body );
 	if ( is_wp_error( $body ) ) {
 		$error_data = $body->get_error_data();
@@ -216,27 +211,9 @@ function edd_process_paypal_ipn() {
 		exit;
 	}
 	$body = $body ?? $raw_body;
-	if ( ! is_string( $body ) || $body === '' || strlen( $body ) > 131072 ) {
-		status_header( is_string( $body ) && strlen( $body ) > 131072 ? 413 : 400 );
+	if ( ! is_string( $body ) || $body === '' ) {
+		status_header( $body === false ? 503 : 400 );
 		exit;
-	}
-
-	// Parse without PHP's key normalization or silent overwriting of duplicate fields.
-	$fields = explode( '&', $body );
-	$encoded_data_array = array();
-	if ( count( $fields ) > 512 ) {
-		status_header( 413 );
-		exit;
-	}
-	foreach ( $fields as $field ) {
-		$pair = explode( '=', $field, 2 );
-		$name = urldecode( $pair[0] );
-		if ( count( $pair ) !== 2 || ! preg_match( '/\A[a-zA-Z_][a-zA-Z0-9_]*\z/', $name )
-			|| strcasecmp( $name, 'cmd' ) === 0 || isset( $encoded_data_array[ $name ] ) ) {
-			status_header( 400 );
-			exit;
-		}
-		$encoded_data_array[ $name ] = urldecode( $pair[1] );
 	}
 
 	$verification_url = edd_is_test_mode()
@@ -246,9 +223,7 @@ function edd_process_paypal_ipn() {
 		'timeout'             => 45,
 		'redirection'         => 0,
 		'httpversion'         => '1.1',
-		'limit_response_size' => 1024,
 		'sslverify'           => true,
-		'user-agent'          => 'WPI-Cart-PayPal-IPN/1.0',
 		'headers'             => array( 'Content-Type' => 'application/x-www-form-urlencoded', 'Connection' => 'close' ),
 		'body'                => 'cmd=_notify-validate&' . $body,
 	) );
@@ -262,7 +237,31 @@ function edd_process_paypal_ipn() {
 		exit;
 	}
 
-	status_header( 200 );
+	// Decode fields only after PayPal has verified the original body.
+	parse_str( $body, $encoded_data_array );
+	if ( isset( $encoded_data_array['cmd'] ) ) {
+		status_header( 400 );
+		exit;
+	}
+	foreach ( $encoded_data_array as $value ) {
+		if ( ! is_string( $value ) ) {
+			status_header( 400 );
+			exit;
+		}
+	}
+
+	foreach ( $encoded_data_array as $key => $value ) {
+
+		if ( false !== strpos( $key, 'amp;' ) ) {
+			$new_key = str_replace( '&amp;', '&', $key );
+			$new_key = str_replace( 'amp;', '&' , $new_key );
+
+			unset( $encoded_data_array[ $key ] );
+			$encoded_data_array[ $new_key ] = $value;
+		}
+
+	}
+
 	$defaults = array(
 		'txn_type'       => '',
 		'payment_status' => ''
