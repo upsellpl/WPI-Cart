@@ -199,49 +199,56 @@ add_action( 'init', 'edd_listen_for_paypal_ipn' );
  * @return void
  */
 function edd_process_paypal_ipn() {
-	// Check the request method is POST
-	if ( isset( $_SERVER['REQUEST_METHOD'] ) && $_SERVER['REQUEST_METHOD'] != 'POST' ) {
+	if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' ) {
 		return;
 	}
 
-	// Set initial post data to empty string
-	$post_data = '';
-
-	// Fallback just in case post_max_size is lower than needed
-	if ( ini_get( 'allow_url_fopen' ) ) {
-		$post_data = file_get_contents( 'php://input' );
-	} else {
-		// If allow_url_fopen is not enabled, then make sure that post_max_size is large enough
-		ini_set( 'post_max_size', '12M' );
+	$raw_body = file_get_contents( 'php://input' );
+	$body = apply_filters( 'edd_paypal_ipn_body', null, $raw_body );
+	if ( is_wp_error( $body ) ) {
+		$error_data = $body->get_error_data();
+		status_header( ( $error_data['status'] ?? null ) === 413 ? 413 : 400 );
+		exit;
 	}
-	// Start the encoded data collection with notification command
-	$encoded_data = 'cmd=_notify-validate';
+	$body = $body ?? $raw_body;
+	if ( ! is_string( $body ) || $body === '' ) {
+		status_header( $body === false ? 503 : 400 );
+		exit;
+	}
 
-	// Get current arg separator
-	$arg_separator = edd_get_php_arg_separator_output();
+	$verification_url = edd_is_test_mode()
+		? 'https://ipnpb.sandbox.paypal.com/cgi-bin/webscr'
+		: 'https://ipnpb.paypal.com/cgi-bin/webscr';
+	$api_response = wp_remote_post( $verification_url, array(
+		'timeout'             => 45,
+		'redirection'         => 0,
+		'httpversion'         => '1.1',
+		'sslverify'           => true,
+		'headers'             => array( 'Content-Type' => 'application/x-www-form-urlencoded', 'Connection' => 'close' ),
+		'body'                => 'cmd=_notify-validate&' . $body,
+	) );
 
-	// Verify there is a post_data
-	if ( $post_data || strlen( $post_data ) > 0 ) {
-		// Append the data
-		$encoded_data .= $arg_separator.$post_data;
-	} else {
-		// Check if POST is empty
-		if ( empty( $_POST ) ) {
-			// Nothing to do
-			return;
-		} else {
-			// Loop through each POST
-			foreach ( $_POST as $key => $value ) {
-				// Encode the value and append the data
-				$encoded_data .= $arg_separator."$key=" . urlencode( $value );
-			}
+	$http_ok = ! is_wp_error( $api_response ) && wp_remote_retrieve_response_code( $api_response ) === 200;
+	$result = $http_ok ? wp_remote_retrieve_body( $api_response ) : '';
+	if ( ! $http_ok || $result !== 'VERIFIED' ) {
+		status_header( $result === 'INVALID' ? 400 : 503 );
+		$message = $result === 'INVALID' ? 'PayPal rejected the IPN.' : 'PayPal IPN verification unavailable.';
+		edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), $message );
+		exit;
+	}
+
+	// Decode fields only after PayPal has verified the original body.
+	parse_str( $body, $encoded_data_array );
+	if ( isset( $encoded_data_array['cmd'] ) ) {
+		status_header( 400 );
+		exit;
+	}
+	foreach ( $encoded_data_array as $value ) {
+		if ( ! is_string( $value ) ) {
+			status_header( 400 );
+			exit;
 		}
 	}
-
-
-
-	// Convert collected post data to an array
-	parse_str( $encoded_data, $encoded_data_array );
 
 	foreach ( $encoded_data_array as $key => $value ) {
 
@@ -254,49 +261,6 @@ function edd_process_paypal_ipn() {
 		}
 
 	}
-
-	// Get the PayPal redirect uri
-	$paypal_redirect = edd_get_paypal_redirect( true );
-
-	if ( ! edd_get_option( 'disable_paypal_verification' ) ) {
-
-		// Validate the IPN
-
-		$remote_post_vars      = array(
-			'method'           => 'POST',
-			'timeout'          => 45,
-			'redirection'      => 5,
-			'httpversion'      => '1.1',
-			'blocking'         => true,
-			'headers'          => array(
-				'host'         => 'www.paypal.com',
-				'connection'   => 'close',
-				'content-type' => 'application/x-www-form-urlencoded',
-				'post'         => '/cgi-bin/webscr HTTP/1.1',
-
-			),
-			'sslverify'        => false,
-			'body'             => $encoded_data_array
-		);
-
-		// Get response
-		$api_response = wp_remote_post( edd_get_paypal_redirect(), $remote_post_vars );
-
-		if ( is_wp_error( $api_response ) ) {
-			edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), sprintf( __( 'Invalid IPN verification response. IPN data: %s', 'easy-digital-downloads' ), json_encode( $api_response ) ) );
-			return; // Something went wrong
-		}
-
-		if ( $api_response['body'] !== 'VERIFIED' && edd_get_option( 'disable_paypal_verification', false ) ) {
-			edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), sprintf( __( 'Invalid IPN verification response. IPN data: %s', 'easy-digital-downloads' ), json_encode( $api_response ) ) );
-			return; // Response not okay
-		}
-
-	}
-
-	// Check if $post_data_array has been populated
-	if ( ! is_array( $encoded_data_array ) && !empty( $encoded_data_array ) )
-		return;
 
 	$defaults = array(
 		'txn_type'       => '',
