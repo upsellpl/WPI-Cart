@@ -200,23 +200,66 @@ add_action( 'init', 'edd_listen_for_paypal_ipn' );
  */
 function edd_process_paypal_ipn() {
 	if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' ) {
-		header( 'Allow: POST' );
-		edd_paypal_finish_ipn( new WP_Error( 'invalid_method', '', [ 'status' => 405 ] ) );
+		return;
 	}
 
-	$body = edd_paypal_read_ipn_body();
+	// Allow room for the transport envelope. Verify the original IPN bytes.
+	$raw_body = file_get_contents( 'php://input', false, null, 0, 786433 );
+	if ( ! is_string( $raw_body ) || strlen( $raw_body ) > 786432 ) {
+		status_header( $raw_body === false ? 503 : 413 );
+		exit;
+	}
+	$body = apply_filters( 'edd_paypal_ipn_body', null, $raw_body );
 	if ( is_wp_error( $body ) ) {
-		edd_paypal_finish_ipn( $body );
+		$error_data = $body->get_error_data();
+		status_header( ( $error_data['status'] ?? null ) === 413 ? 413 : 400 );
+		exit;
 	}
-	$encoded_data_array = edd_paypal_parse_ipn( $body );
-	if ( is_wp_error( $encoded_data_array ) ) {
-		edd_paypal_finish_ipn( $encoded_data_array );
+	$body = $body ?? $raw_body;
+	if ( ! is_string( $body ) || $body === '' || strlen( $body ) > 131072 ) {
+		status_header( is_string( $body ) && strlen( $body ) > 131072 ? 413 : 400 );
+		exit;
 	}
 
-	$mode = edd_is_test_mode() ? 'test' : 'live';
-	$verified = edd_paypal_verify_ipn( $body, $mode );
-	if ( is_wp_error( $verified ) ) {
-		edd_paypal_finish_ipn( $verified );
+	// Parse without PHP's key normalization or silent overwriting of duplicate fields.
+	$fields = explode( '&', $body );
+	$encoded_data_array = array();
+	if ( count( $fields ) > 512 ) {
+		status_header( 413 );
+		exit;
+	}
+	foreach ( $fields as $field ) {
+		$pair = explode( '=', $field, 2 );
+		$name = urldecode( $pair[0] );
+		if ( count( $pair ) !== 2 || ! preg_match( '/\A[a-zA-Z_][a-zA-Z0-9_]*\z/', $name )
+			|| strcasecmp( $name, 'cmd' ) === 0 || isset( $encoded_data_array[ $name ] ) ) {
+			status_header( 400 );
+			exit;
+		}
+		$encoded_data_array[ $name ] = urldecode( $pair[1] );
+	}
+
+	$verification_url = edd_is_test_mode()
+		? 'https://ipnpb.sandbox.paypal.com/cgi-bin/webscr'
+		: 'https://ipnpb.paypal.com/cgi-bin/webscr';
+	$api_response = wp_remote_post( $verification_url, array(
+		'timeout'             => 45,
+		'redirection'         => 0,
+		'httpversion'         => '1.1',
+		'limit_response_size' => 1024,
+		'sslverify'           => true,
+		'user-agent'          => 'WPI-Cart-PayPal-IPN/1.0',
+		'headers'             => array( 'Content-Type' => 'application/x-www-form-urlencoded', 'Connection' => 'close' ),
+		'body'                => 'cmd=_notify-validate&' . $body,
+	) );
+
+	$http_ok = ! is_wp_error( $api_response ) && wp_remote_retrieve_response_code( $api_response ) === 200;
+	$result = $http_ok ? wp_remote_retrieve_body( $api_response ) : '';
+	if ( ! $http_ok || $result !== 'VERIFIED' ) {
+		status_header( $result === 'INVALID' ? 400 : 503 );
+		$message = $result === 'INVALID' ? 'PayPal rejected the IPN.' : 'PayPal IPN verification unavailable.';
+		edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), $message );
+		exit;
 	}
 
 	status_header( 200 );
@@ -238,95 +281,6 @@ function edd_process_paypal_ipn() {
 	}
 	exit;
 }
-function edd_paypal_read_ipn_body(): string|WP_Error {
-	// The outer request may contain an encoded transport envelope; the IPN itself is limited separately.
-	$raw_body = file_get_contents( 'php://input', false, null, 0, 786433 );
-	if ( is_string( $raw_body ) && strlen( $raw_body ) > 786432 ) {
-		return new WP_Error( 'request_too_large', '', [ 'status' => 413 ] );
-	}
-	// null: direct IPN; string: original body from an adapter; WP_Error: reject without fallback.
-	$body = apply_filters( 'edd_paypal_ipn_body', null, $raw_body );
-	if ( is_wp_error( $body ) ) {
-		return $body;
-	}
-	if ( $body === null ) {
-		if ( $raw_body === false ) {
-			return new WP_Error( 'ipn_read_failed', '', [ 'status' => 503 ] );
-		}
-		$body = $raw_body;
-	}
-	if ( ! is_string( $body ) || $body === '' ) {
-		return new WP_Error( 'missing_ipn_body' );
-	}
-	if ( strlen( $body ) > 131072 ) {
-		return new WP_Error( 'ipn_too_large', '', [ 'status' => 413 ] );
-	}
-	return $body;
-}
-
-function edd_paypal_parse_ipn( string $body ): array|WP_Error {
-	$fields = explode( '&', $body );
-	if ( count( $fields ) > 512 ) {
-		return new WP_Error( 'too_many_ipn_fields', '', [ 'status' => 413 ] );
-	}
-	$data = [];
-	foreach ( $fields as $field ) {
-		if ( strpos( $field, '=' ) === false || preg_match( '/%(?![0-9a-fA-F]{2})/', $field ) ) {
-			return new WP_Error( 'invalid_ipn_encoding' );
-		}
-		[ $name, $value ] = explode( '=', $field, 2 );
-		$name = urldecode( $name );
-		$value = urldecode( $value );
-		if ( strlen( $name ) > 128 || ! preg_match( '/\A[a-zA-Z_][a-zA-Z0-9_]*\z/', $name )
-			|| strcasecmp( $name, 'cmd' ) === 0 || array_key_exists( $name, $data ) ) {
-			return new WP_Error( 'ambiguous_ipn_fields' );
-		}
-		if ( strlen( $value ) > 65536 ) {
-			return new WP_Error( 'ipn_field_too_large', '', [ 'status' => 413 ] );
-		}
-		$data[ $name ] = $value;
-	}
-	return $data;
-}
-
-function edd_paypal_verify_ipn( string $body, string $mode ): bool|WP_Error {
-	$url = $mode === 'test' ? 'https://ipnpb.sandbox.paypal.com/cgi-bin/webscr' : 'https://ipnpb.paypal.com/cgi-bin/webscr';
-	$response = wp_remote_post( $url, [
-		'timeout' => 45,
-		'redirection' => 0,
-		'httpversion' => '1.1',
-		'limit_response_size' => 1024,
-		'sslverify' => true,
-		'user-agent' => 'WPI-Cart-PayPal-IPN/1.0',
-		'headers' => [ 'Content-Type' => 'application/x-www-form-urlencoded', 'Connection' => 'close' ],
-		'body' => 'cmd=_notify-validate&' . $body,
-	] );
-	if ( is_wp_error( $response ) || wp_remote_retrieve_response_code( $response ) !== 200 ) {
-		return new WP_Error( 'verification_unavailable', '', [ 'status' => 503 ] );
-	}
-	$result = wp_remote_retrieve_body( $response );
-	if ( $result !== 'VERIFIED' ) {
-		return new WP_Error( $result === 'INVALID' ? 'verification_rejected' : 'unexpected_verification_response', '', [ 'status' => $result === 'INVALID' ? 400 : 503 ] );
-	}
-	return true;
-}
-
-function edd_paypal_log_ipn_error( WP_Error $error ): WP_Error {
-	$details = $error->get_error_data();
-	$status = is_array( $details ) ? ( $details['status'] ?? 400 ) : 400;
-	$status = in_array( $status, [ 400, 405, 413, 503 ], true ) ? $status : 400;
-	status_header( $status );
-	// Error messages and transport responses can contain personal data; record only a bounded reason code.
-	$code = substr( sanitize_key( $error->get_error_code() ), 0, 80 );
-	edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), 'PayPal IPN rejected: ' . $code );
-	return $error;
-}
-
-function edd_paypal_finish_ipn( WP_Error $error ): void {
-	edd_paypal_log_ipn_error( $error );
-	exit;
-}
-
 add_action( 'edd_verify_paypal_ipn', 'edd_process_paypal_ipn' );
 
 /**
