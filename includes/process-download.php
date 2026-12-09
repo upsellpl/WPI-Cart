@@ -110,8 +110,9 @@ function edd_process_download() {
 		// Allow the file to be altered before any headers are sent
 		$requested_file = apply_filters( 'edd_requested_file', $requested_file, $download_files, $args['file_key'] );
 
-		$file_path = edd_resolve_local_download( $requested_file );
-		if ( false === $file_path ) {
+		$is_native_path = edd_is_absolute_download_path( $requested_file );
+		$file_url       = edd_parse_download_url( $requested_file );
+		if ( ! $is_native_path && ! $file_url ) {
 			wp_die( __( 'This file could not be downloaded.', 'easy-digital-downloads' ), '', array( 'response' => 403 ) );
 			return;
 		}
@@ -155,8 +156,10 @@ function edd_process_download() {
             do_action('wpi_file_downloaded', $attachment_id);
         }
 
+		$upload_mapping = $file_url ? edd_get_download_url_mapping( $file_url ) : false;
+
 		// Unmapped external URLs keep their existing redirect or PHP stream behavior.
-		if ( null === $file_path && ! edd_is_local_file( $requested_file ) ) {
+		if ( $file_url && ! $upload_mapping && ! edd_is_local_file( $requested_file ) ) {
 			edd_deliver_download( $requested_file, apply_filters( 'edd_file_download_method_redirect', true ) );
 			exit;
 		}
@@ -166,7 +169,7 @@ function edd_process_download() {
 		}
 
 		// Native paths must be streamed even when the configured method is redirect.
-		if ( null !== $file_path && edd_is_absolute_download_path( $requested_file ) ) {
+		if ( $is_native_path ) {
 			$method = 'direct';
 		}
 
@@ -180,10 +183,39 @@ function edd_process_download() {
 			case 'direct' :
 			default:
 
-				if ( null === $file_path ) {
-					// A site page has no file to stream.
+				$direct    = false;
+				$file_path = $requested_file;
+
+				if ( $is_native_path ) {
+					$direct = true;
+				} elseif ( $upload_mapping ) {
+					$file_path = $upload_mapping['path'];
+					$direct    = true;
+				} elseif ( $file_url ) {
+					$site_path    = edd_download_url_suffix( $file_url, site_url() );
+					$content_path = edd_download_url_suffix( $file_url, content_url() );
+					$uploads      = defined( 'UPLOADS' ) ? trim( UPLOADS, '/' ) : '';
+
+					if ( '' !== $uploads && false !== $site_path && strpos( $site_path, $uploads . '/' ) === 0 ) {
+						$file_path = ABSPATH . $site_path;
+						$direct    = true;
+					} elseif ( false !== $content_path ) {
+						$file_path = WP_CONTENT_DIR . '/' . $content_path;
+						$direct    = true;
+					}
+				}
+
+				if ( ! $direct ) {
 					edd_deliver_download( $requested_file, true );
 					break;
+				}
+
+				// Validate the mapped path before exposing it to PHP or the web server.
+				$directories = $upload_mapping ? array( $upload_mapping['basedir'] ) : array_column( edd_get_local_download_mappings(), 'basedir' );
+				$file_path   = edd_validate_local_download_path( $file_path, $directories );
+				if ( false === $file_path ) {
+					wp_die( __( 'This file could not be downloaded.', 'easy-digital-downloads' ), '', array( 'response' => 403 ) );
+					return;
 				}
 
 				if ( ! edd_symlink_file_downloads() ) {
@@ -446,12 +478,23 @@ function edd_resolve_local_download( $file ) {
 		return edd_validate_local_download_path( $mapping['path'], array( $mapping['basedir'] ) );
 	}
 
+	$site_path    = edd_download_url_suffix( $url, site_url() );
+	$content_path = edd_download_url_suffix( $url, content_url() );
+	$uploads      = defined( 'UPLOADS' ) ? trim( UPLOADS, '/' ) : '';
+	$directories  = array_column( $mappings, 'basedir' );
+
+	if ( '' !== $uploads && false !== $site_path && strpos( $site_path, $uploads . '/' ) === 0 ) {
+		return edd_validate_local_download_path( ABSPATH . $site_path, $directories );
+	}
+
+	if ( false !== $content_path && edd_is_local_file( $file ) ) {
+		return edd_validate_local_download_path( WP_CONTENT_DIR . '/' . $content_path, $directories );
+	}
+
 	// Keep site pages as URLs, but do not redirect to an unmapped local file.
-	$site_path = edd_download_url_suffix( $url, site_url() );
 	$document_root = isset( $_SERVER['DOCUMENT_ROOT'] ) ? $_SERVER['DOCUMENT_ROOT'] : '';
 	if ( edd_is_local_file( $file ) && (
-		false !== edd_download_url_suffix( $url, content_url() )
-		|| ( $site_path && is_file( ABSPATH . $site_path ) )
+		( $site_path && is_file( ABSPATH . $site_path ) )
 		|| ( edd_is_absolute_download_path( $document_root ) && is_file( rtrim( $document_root, '/\\' ) . $url['path'] ) )
 	) ) {
 		return false;
