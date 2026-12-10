@@ -139,10 +139,8 @@ function edd_purchase_form_validate_fields() {
 	$valid_data = array(
 		'gateway'          => edd_purchase_form_validate_gateway(), // Gateway fallback
 		'discount'         => edd_purchase_form_validate_discounts(),    // Set default discount
-		'need_new_user'    => false,     // New user flag
 		'need_user_login'  => false,     // Login user flag
 		'logged_user_data' => array(),   // Logged user collected data
-		'new_user_data'    => array(),   // New user collected data
 		'login_user_data'  => array(),   // Login user collected data
 		'guest_user_data'  => array(),   // Guest user collected data
 		'cc_info'          => edd_purchase_form_validate_cc()    // Credit card info
@@ -155,13 +153,6 @@ function edd_purchase_form_validate_fields() {
 	if ( is_user_logged_in() ) {
 		// Collect logged in user data
 		$valid_data['logged_in_user'] = edd_purchase_form_validate_logged_in_user();
-	} else if ( isset( $_POST['edd-purchase-var'] ) && $_POST['edd-purchase-var'] == 'needs-to-register' ) {
-		// Set new user registration as required
-		$valid_data['need_new_user'] = true;
-
-		// Validate new user data
-		$valid_data['new_user_data'] = edd_purchase_form_validate_new_user();
-		// Check if login validation is needed
 	} else if ( isset( $_POST['edd-purchase-var'] ) && $_POST['edd-purchase-var'] == 'needs-to-login' ) {
 		// Set user login as required
 		$valid_data['need_user_login'] = true;
@@ -377,105 +368,6 @@ function edd_purchase_form_validate_logged_in_user() {
 }
 
 /**
- * Purchase Form Validate New User
- *
- * @access      private
- * @since       1.0.8.1
- * @return      array
- */
-function edd_purchase_form_validate_new_user() {
-	$registering_new_user = false;
-
-	// Start an empty array to collect valid user data
-	$valid_user_data = array(
-		// Assume there will be errors
-		'user_id' => -1,
-		// Get first name
-		'user_first' => isset( $_POST["edd_first"] ) ? sanitize_text_field( $_POST["edd_first"] ) : '',
-		// Get last name
-		'user_last' => isset( $_POST["edd_last"] ) ? sanitize_text_field( $_POST["edd_last"] ) : '',
-	);
-
-	// Check the new user's credentials against existing ones
-	$user_login   = isset( $_POST["edd_user_login"] ) ? trim( $_POST["edd_user_login"] ) : false;
-	$user_email   = isset( $_POST['edd_email'] ) ? trim( $_POST['edd_email'] ) : false;
-	$user_pass    = isset( $_POST["edd_user_pass"] ) ? trim( $_POST["edd_user_pass"] ) : false;
-	$pass_confirm = isset( $_POST["edd_user_pass_confirm"] ) ? trim( $_POST["edd_user_pass_confirm"] ) : false;
-
-	// Loop through required fields and show error messages
-	foreach ( edd_purchase_form_required_fields() as $field_name => $value ) {
-		if ( in_array( $value, edd_purchase_form_required_fields() ) && empty( $_POST[ $field_name ] ) ) {
-			edd_set_error( $value['error_id'], $value['error_message'] );
-		}
-	}
-
-	// Check if we have an username to register
-	if ( $user_login && strlen( $user_login ) > 0 ) {
-		$registering_new_user = true;
-
-		// We have an user name, check if it already exists
-		if ( username_exists( $user_login ) ) {
-			// Username already registered
-			edd_set_error( 'username_unavailable', __( 'Username already taken', 'easy-digital-downloads' ) );
-			// Check if it's valid
-		} else if ( ! edd_validate_username( $user_login ) ) {
-				// Invalid username
-				if ( is_multisite() )
-					edd_set_error( 'username_invalid', __( 'Invalid username. Only lowercase letters (a-z) and numbers are allowed', 'easy-digital-downloads' ) );
-				else
-					edd_set_error( 'username_invalid', __( 'Invalid username', 'easy-digital-downloads' ) );
-			} else {
-			// All the checks have run and it's good to go
-			$valid_user_data['user_login'] = $user_login;
-		}
-	} else {
-		if ( edd_no_guest_checkout() ) {
-			edd_set_error( 'registration_required', __( 'You must register or login to complete your purchase', 'easy-digital-downloads' ) );
-		}
-	}
-
-	// Check if we have an email to verify
-	if ( $user_email && strlen( $user_email ) > 0 ) {
-		// Validate email
-		if ( ! is_email( $user_email ) ) {
-			edd_set_error( 'email_invalid', __( 'Invalid email', 'easy-digital-downloads' ) );
-			// Check if email exists
-		} else if ( email_exists( $user_email ) && $registering_new_user ) {
-				edd_set_error( 'email_used', __( 'Email already used', 'easy-digital-downloads' ) );
-			} else {
-			// All the checks have run and it's good to go
-			$valid_user_data['user_email'] = $user_email;
-		}
-	} else {
-		// No email
-		edd_set_error( 'email_empty', __( 'Enter an email', 'easy-digital-downloads' ) );
-	}
-
-	// Check password
-	if ( $user_pass && $pass_confirm ) {
-		// Verify confirmation matches
-		if ( $user_pass != $pass_confirm ) {
-			// Passwords do not match
-			edd_set_error( 'password_mismatch', __( 'Passwords don\'t match', 'easy-digital-downloads' ) );
-		} else {
-			// All is good to go
-			$valid_user_data['user_pass'] = $user_pass;
-		}
-	} else {
-		// Password or confirmation missing
-		if ( ! $user_pass && $registering_new_user ) {
-			// The password is invalid
-			edd_set_error( 'password_empty', __( 'Enter a password', 'easy-digital-downloads' ) );
-		} else if ( ! $pass_confirm && $registering_new_user ) {
-			// Confirmation password is invalid
-			edd_set_error( 'confirmation_empty', __( 'Enter the password confirmation', 'easy-digital-downloads' ) );
-		}
-	}
-
-	return $valid_user_data;
-}
-
-/**
  * Purchase Form Validate User Login
  *
  * @access      private
@@ -589,50 +481,6 @@ function edd_purchase_form_validate_guest_user() {
 }
 
 /**
- * Register New User
- *
- * @param array   $user_data
- *
- * @access  private
- * @since  1.0.8.1
- * @return  integer
- */
-function edd_register_and_login_new_user( $user_data = array() ) {
-	// Verify the array
-	if ( empty( $user_data ) )
-		return -1;
-
-	if ( edd_get_errors() )
-		return -1;
-
-	$user_args = apply_filters( 'edd_insert_user_args', array(
-		'user_login'      => isset( $user_data['user_login'] ) ? $user_data['user_login'] : '',
-		'user_pass'       => isset( $user_data['user_pass'] )  ? $user_data['user_pass']  : '',
-		'user_email'      => isset( $user_data['user_email'] ) ? $user_data['user_email'] : '',
-		'first_name'      => isset( $user_data['user_first'] ) ? $user_data['user_first'] : '',
-		'last_name'       => isset( $user_data['user_last'] )  ? $user_data['user_last']  : '',
-		'user_registered' => date( 'Y-m-d H:i:s' ),
-		'role'            => get_option( 'default_role' )
-	), $user_data );
-
-	// Insert new user
-	$user_id = wp_insert_user( $user_args );
-
-	// Validate inserted user
-	if ( is_wp_error( $user_id ) )
-		return -1;
-
-	// Allow themes and plugins to filter the user data
-	$user_data = apply_filters( 'edd_insert_user_data', $user_data, $user_args );
-
-	// Allow themes and plugins to hook
-	do_action( 'edd_insert_user', $user_id, $user_data );
-
-	// Return user id
-	return $user_id;
-}
-
-/**
  * Get Purchase Form User
  *
  * @param array   $valid_data
@@ -652,24 +500,15 @@ function edd_get_purchase_form_user( $valid_data = array() ) {
 	} else if ( is_user_logged_in() ) {
 		// Set the valid user as the logged in collected data
 		$user = $valid_data['logged_in_user'];
-	} else if ( $valid_data['need_new_user'] === true || $valid_data['need_user_login'] === true  ) {
-		// New user registration
-		if ( $valid_data['need_new_user'] === true ) {
-			// Set user
-			$user = $valid_data['new_user_data'];
-			// Register new user
-			$user['user_id'] = edd_register_and_login_new_user( $user );
-			// Validated login data
-		} else if ( $valid_data['need_user_login'] === true  && ! $is_ajax ) {
-			/*
-			 * This is still here for backwards compatibility.
-			 * Use the validated customer data when they click "Purchase" instead of
-			 * submitting the login form.
-			 */
+	} else if ( $valid_data['need_user_login'] === true && ! $is_ajax ) {
+		/*
+		 * This is still here for backwards compatibility.
+		 * Use the validated customer data when they click "Purchase" instead of
+		 * submitting the login form.
+		 */
 
-			// Set user
-			$user = $valid_data['login_user_data'];
-		}
+		// Set user
+		$user = $valid_data['login_user_data'];
 	}
 
 	// Check guest checkout
