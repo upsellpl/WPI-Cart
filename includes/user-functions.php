@@ -519,7 +519,6 @@ function edd_new_user_notification( $user_id = 0, $user_data = array() ) {
 	$emails->send( $user_data['user_email'], $user_subject, $user_message );
 
 }
-add_action( 'edd_insert_user', 'edd_new_user_notification', 10, 2 );
 
 /**
  * Set a user's status to pending
