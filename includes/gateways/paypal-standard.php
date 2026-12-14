@@ -203,15 +203,9 @@ function edd_process_paypal_ipn() {
 		return;
 	}
 
-	$raw_body = file_get_contents( 'php://input' );
-	$body = apply_filters( 'edd_paypal_ipn_body', null, $raw_body );
-	if ( is_wp_error( $body ) ) {
-		$error_data = $body->get_error_data();
-		status_header( ( $error_data['status'] ?? null ) === 413 ? 413 : 400 );
-		exit;
-	}
-	$body = $body ?? $raw_body;
-	if ( ! is_string( $body ) || $body === '' ) {
+	$body = file_get_contents( 'php://input' );
+
+	if ( $body === false || $body === '' ) {
 		status_header( $body === false ? 503 : 400 );
 		exit;
 	}
