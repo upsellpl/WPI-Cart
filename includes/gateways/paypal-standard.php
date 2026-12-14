@@ -199,57 +199,59 @@ add_action( 'init', 'edd_listen_for_paypal_ipn' );
  * @return void
  */
 function edd_process_paypal_ipn() {
+	// Check the request method is POST
 	if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' ) {
 		return;
 	}
 
 	$post_data = file_get_contents( 'php://input' );
-
 	if ( $post_data === false || $post_data === '' ) {
 		status_header( $post_data === false ? 503 : 400 );
 		exit;
 	}
 
+	// PayPal requires the original IPN bytes, including field order and encoding.
 	$verification_url = edd_is_test_mode()
 		? 'https://ipnpb.sandbox.paypal.com/cgi-bin/webscr'
 		: 'https://ipnpb.paypal.com/cgi-bin/webscr';
 
-	$remote_post_vars = array(
-		'timeout'     => 45,
-		'redirection' => 0,
-		'httpversion' => '1.1',
-		'headers'     => array(
+	$remote_post_vars      = array(
+		'method'           => 'POST',
+		'timeout'          => 45,
+		'redirection'      => 0,
+		'httpversion'      => '1.1',
+		'blocking'         => true,
+		'headers'          => array(
 			'connection'   => 'close',
 			'content-type' => 'application/x-www-form-urlencoded',
 		),
-		'sslverify'   => true,
-		'body'        => 'cmd=_notify-validate&' . $post_data,
+		'sslverify'        => true,
+		'body'             => 'cmd=_notify-validate&' . $post_data
 	);
 
 	$api_response = wp_remote_post( $verification_url, $remote_post_vars );
-	$http_ok = ! is_wp_error( $api_response ) && wp_remote_retrieve_response_code( $api_response ) === 200;
-	$result = $http_ok ? wp_remote_retrieve_body( $api_response ) : '';
-	if ( ! $http_ok || $result !== 'VERIFIED' ) {
-		status_header( $result === 'INVALID' ? 400 : 503 );
-		$message = $result === 'INVALID' ? 'PayPal rejected the IPN.' : 'PayPal IPN verification unavailable.';
-		edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), $message );
+
+	if ( is_wp_error( $api_response ) || wp_remote_retrieve_response_code( $api_response ) !== 200 ) {
+		status_header( 503 );
+		edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), 'PayPal IPN verification unavailable.' );
 		exit;
 	}
 
-	// Decode fields only after PayPal has verified the original body.
-	parse_str( $post_data, $encoded_data_array );
-	if ( isset( $encoded_data_array['cmd'] ) ) {
-		status_header( 400 );
+	$result = wp_remote_retrieve_body( $api_response );
+	if ( $result !== 'VERIFIED' ) {
+		status_header( $result === 'INVALID' ? 400 : 503 );
+		edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), 'Invalid IPN verification response.' );
 		exit;
 	}
-	foreach ( $encoded_data_array as $value ) {
-		if ( ! is_string( $value ) ) {
+
+	// Convert collected post data to an array
+	parse_str( $post_data, $encoded_data_array );
+
+	foreach ( $encoded_data_array as $key => $value ) {
+		if ( $key === 'cmd' || ! is_string( $value ) ) {
 			status_header( 400 );
 			exit;
 		}
-	}
-
-	foreach ( $encoded_data_array as $key => $value ) {
 
 		if ( false !== strpos( $key, 'amp;' ) ) {
 			$new_key = str_replace( '&amp;', '&', $key );
