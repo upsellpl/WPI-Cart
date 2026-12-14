@@ -203,25 +203,30 @@ function edd_process_paypal_ipn() {
 		return;
 	}
 
-	$body = file_get_contents( 'php://input' );
+	$post_data = file_get_contents( 'php://input' );
 
-	if ( $body === false || $body === '' ) {
-		status_header( $body === false ? 503 : 400 );
+	if ( $post_data === false || $post_data === '' ) {
+		status_header( $post_data === false ? 503 : 400 );
 		exit;
 	}
 
 	$verification_url = edd_is_test_mode()
 		? 'https://ipnpb.sandbox.paypal.com/cgi-bin/webscr'
 		: 'https://ipnpb.paypal.com/cgi-bin/webscr';
-	$api_response = wp_remote_post( $verification_url, array(
-		'timeout'             => 45,
-		'redirection'         => 0,
-		'httpversion'         => '1.1',
-		'sslverify'           => true,
-		'headers'             => array( 'Content-Type' => 'application/x-www-form-urlencoded', 'Connection' => 'close' ),
-		'body'                => 'cmd=_notify-validate&' . $body,
-	) );
 
+	$remote_post_vars = array(
+		'timeout'     => 45,
+		'redirection' => 0,
+		'httpversion' => '1.1',
+		'headers'     => array(
+			'connection'   => 'close',
+			'content-type' => 'application/x-www-form-urlencoded',
+		),
+		'sslverify'   => true,
+		'body'        => 'cmd=_notify-validate&' . $post_data,
+	);
+
+	$api_response = wp_remote_post( $verification_url, $remote_post_vars );
 	$http_ok = ! is_wp_error( $api_response ) && wp_remote_retrieve_response_code( $api_response ) === 200;
 	$result = $http_ok ? wp_remote_retrieve_body( $api_response ) : '';
 	if ( ! $http_ok || $result !== 'VERIFIED' ) {
@@ -232,7 +237,7 @@ function edd_process_paypal_ipn() {
 	}
 
 	// Decode fields only after PayPal has verified the original body.
-	parse_str( $body, $encoded_data_array );
+	parse_str( $post_data, $encoded_data_array );
 	if ( isset( $encoded_data_array['cmd'] ) ) {
 		status_header( 400 );
 		exit;
@@ -364,7 +369,7 @@ function edd_process_paypal_web_accept_and_cart( $data, $payment_id ) {
 		// Retrieve the total purchase amount (before PayPal)
 		$payment_amount = edd_get_payment_amount( $payment_id );
 
-		if ( number_format( (float) $paypal_amount, 2 ) < number_format( (float) $payment_amount, 2 ) ) {
+		if ( round( (float) $paypal_amount, 2 ) < round( (float) $payment_amount, 2 ) ) {
 			// The prices don't match
 			edd_record_gateway_error( __( 'IPN Error', 'easy-digital-downloads' ), sprintf( __( 'Invalid payment amount in IPN response. IPN data: %s', 'easy-digital-downloads' ), json_encode( $data ) ), $payment_id );
 			edd_update_payment_status( $payment_id, 'failed' );
@@ -483,7 +488,7 @@ function edd_process_paypal_refund( $data, $payment_id = 0 ) {
 	$payment_amount = edd_get_payment_amount( $payment_id );
 	$refund_amount  = $data['mc_gross'] * -1;
 
-	if ( number_format( (float) $refund_amount, 2 ) < number_format( (float) $payment_amount, 2 ) ) {
+	if ( round( (float) $refund_amount, 2 ) < round( (float) $payment_amount, 2 ) ) {
 
 		edd_insert_payment_note( $payment_id, sprintf( __( 'Partial PayPal refund processed: %s', 'easy-digital-downloads' ), $data['parent_txn_id'] ) );
 		return; // This is a partial refund
