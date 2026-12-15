@@ -110,8 +110,8 @@ function edd_process_download() {
 		// Allow the file to be altered before any headers are sent
 		$requested_file = apply_filters( 'edd_requested_file', $requested_file, $download_files, $args['file_key'] );
 
-		$is_path = edd_is_absolute_download_path( $requested_file );
-		if ( ! $is_path && ! edd_download_url_parts( $requested_file ) ) {
+		$target = edd_resolve_download_file( $requested_file );
+		if ( false === $target ) {
 			wp_die( __( 'This file could not be downloaded.', 'easy-digital-downloads' ), '', array( 'response' => 403 ) );
 			return;
 		}
@@ -145,8 +145,11 @@ function edd_process_download() {
 		nocache_headers();
 		header("Robots: none");
 		header("Content-Type: " . $ctype . "");
+		header( 'X-Content-Type-Options: nosniff' );
 		header("Content-Description: File Transfer");
-		header("Content-Disposition: attachment; filename=\"" . apply_filters( 'edd_requested_file_name', basename( $requested_file ) ) . "\"");
+		$filename = apply_filters( 'edd_requested_file_name', basename( $requested_file ) );
+		$filename = preg_replace( '/[\x00-\x1F\x7F]/', '', (string) $filename );
+		header( 'Content-Disposition: attachment; filename="' . addcslashes( $filename, '\\"' ) . '"' );
 		header("Content-Transfer-Encoding: binary");
 
         $attachment_id = (int)$attachment_id;
@@ -155,72 +158,35 @@ function edd_process_download() {
             do_action('wpi_file_downloaded', $attachment_id);
         }
 
-		$file_path = edd_get_local_path_from_url( $requested_file );
-		if ( ! $is_path && $file_path === $requested_file && ! edd_is_local_file( $requested_file ) ) {
-			edd_deliver_download( $requested_file, apply_filters( 'edd_file_download_method_redirect', true ) );
-			exit;
+		$local = edd_is_absolute_download_path( $target );
+		if ( $local ) {
+			$redirect = 'redirect' === $method && ! edd_is_absolute_download_path( $requested_file );
+		} else {
+			$redirect = edd_is_local_file( $target ) || apply_filters( 'edd_file_download_method_redirect', true );
 		}
 
-		if( 'x_sendfile' == $method && ( ! function_exists( 'apache_get_modules' ) || ! in_array( 'mod_xsendfile', apache_get_modules() ) ) ) {
-			// If X-Sendfile is selected but is not supported, fallback to Direct
-			$method = 'direct';
+		if ( $local && ! $redirect && ! edd_symlink_file_downloads() ) {
+			$server = (string) getenv( 'SERVER_SOFTWARE' );
+			if ( stristr( $server, 'lighttpd' ) ) {
+				header( 'X-LIGHTTPD-send-file: ' . $target );
+			} elseif ( stristr( $server, 'nginx' ) || stristr( $server, 'cherokee' ) ) {
+				$root = empty( $_SERVER['DOCUMENT_ROOT'] ) ? false : realpath( $_SERVER['DOCUMENT_ROOT'] );
+				if ( $root && edd_download_path_is_inside( $target, $root ) ) {
+					$uri = substr( $target, strlen( rtrim( $root, DIRECTORY_SEPARATOR ) ) + 1 );
+					$segments = explode( DIRECTORY_SEPARATOR, $uri );
+					header( 'X-Accel-Redirect: /' . implode( '/', array_map( 'rawurlencode', $segments ) ) );
+				}
+			}
 		}
 
-		if ( $is_path ) {
-			$method = 'direct';
+		$file = $redirect ? $requested_file : $target;
+		if ( false === edd_deliver_download( $file, $redirect ) && ! headers_sent() ) {
+			header_remove( 'Content-Disposition' );
+			header_remove( 'X-LIGHTTPD-send-file' );
+			header_remove( 'X-Accel-Redirect' );
+			wp_die( __( 'This file could not be downloaded.', 'easy-digital-downloads' ), '', array( 'response' => 403 ) );
+			return;
 		}
-
-		switch( $method ) :
-
-			case 'redirect' :
-
-				// Redirect straight to the file
-				edd_deliver_download( $requested_file, true );
-				break;
-
-			case 'direct' :
-			default:
-
-				$direct = $is_path || $file_path !== $requested_file;
-				if ( $direct ) {
-					$file_path = edd_validate_local_download_path( $file_path );
-					if ( false === $file_path ) {
-						wp_die( __( 'This file could not be downloaded.', 'easy-digital-downloads' ), '', array( 'response' => 403 ) );
-						return;
-					}
-				}
-
-				if ( $direct && ! edd_symlink_file_downloads() ) {
-					header( 'Content-Length: ' . filesize( $file_path ) );
-					$server = (string) getenv( 'SERVER_SOFTWARE' );
-					if ( stristr( $server, 'lighttpd' ) ) {
-						header( 'X-LIGHTTPD-send-file: ' . $file_path );
-					} elseif ( stristr( $server, 'nginx' ) || stristr( $server, 'cherokee' ) ) {
-						$root = empty( $_SERVER['DOCUMENT_ROOT'] ) ? false : realpath( $_SERVER['DOCUMENT_ROOT'] );
-						if ( $root && edd_download_path_is_inside( $file_path, $root ) ) {
-							$uri = substr( $file_path, strlen( rtrim( $root, DIRECTORY_SEPARATOR ) ) + 1 );
-							if ( DIRECTORY_SEPARATOR === '\\' ) {
-								$uri = wp_normalize_path( $uri );
-							}
-							header( 'X-Accel-Redirect: /' . implode( '/', array_map( 'rawurlencode', explode( '/', $uri ) ) ) );
-						}
-					}
-				}
-
-				if( $direct ) {
-
-					edd_deliver_download( $file_path );
-
-				} else {
-
-					// The file supplied does not have a discoverable absolute path
-					edd_deliver_download( $requested_file, true );
-
-				}
-
-				break;
-
-		endswitch;
 
 		edd_die();
 	} else {
@@ -240,45 +206,52 @@ add_action( 'init', 'edd_process_download', 100 );
  * @access   public
  * @param    string    $file
  * @param    bool      $redirect True if we should perform a header redirect instead of calling edd_readfile_chunked()
- * @return   void
+ * @return   bool|int True for redirects, byte count for reads, false on failure.
  */
 function edd_deliver_download( $file = '', $redirect = false ) {
 
-	$file_path = edd_resolve_local_download( $file );
+	$symlink = edd_symlink_file_downloads() && function_exists( 'symlink' );
+	if ( ! $redirect && ! $symlink ) {
+		return edd_readfile_chunked( $file );
+	}
+
+	$file_path = edd_resolve_download_file( $file );
 	if ( false === $file_path ) {
 		return false;
 	}
 
-	/*
-	 * If symlinks are enabled, a link to the file will be created
-	 * This symlink is used to hide the true location of the file, even when the file URL is revealed
-	 * The symlink is deleted after it is used
-	 */
-	if ( null !== $file_path && edd_symlink_file_downloads() && function_exists( 'symlink' ) ) {
-		$file     = edd_get_local_path_from_url( $file );
+	if ( $symlink && edd_is_absolute_download_path( $file_path ) ) {
+		// The filtered URL and directory must refer to the same upload directory.
 		$link_url = edd_get_symlink_url();
 		$dir      = edd_validate_local_download_path( edd_get_symlink_dir(), true );
-		if ( ! $dir || ! edd_download_url_parts( $link_url ) || strpbrk( $link_url, '?#' )
-			|| $dir !== edd_validate_local_download_path( edd_get_local_path_from_url( $link_url ), true ) ) {
+		$link_dir = edd_get_local_path_from_url( $link_url );
+		if ( ! $dir || ! edd_is_absolute_download_path( $link_dir ) || strpbrk( $link_url, '?#' ) ) {
+			return false;
+		}
+		if ( realpath( $link_dir ) !== $dir ) {
 			return false;
 		}
 
 		// Generate a symbolic link
-		$ext       = edd_get_file_extension( $file );
-		$parts     = explode( '.', $file );
-		$name      = basename( $parts[0] );
-		$md5       = md5( $file );
-		$file_name = $name . '_' . substr( $md5, 0, -15 ) . '.' . $ext;
+		$ext       = pathinfo( $file_path, PATHINFO_EXTENSION );
+		$name      = pathinfo( $file_path, PATHINFO_FILENAME );
+		$md5       = md5( $file_path );
+		$file_name = $name . '_' . substr( $md5, 0, -15 );
+		if ( '' !== $ext ) {
+			$file_name .= '.' . $ext;
+		}
 		$path      = $dir . '/' . $file_name;
 		$url       = rtrim( $link_url, '/' ) . '/' . rawurlencode( $file_name );
 
-		$link = is_link( $path ) || file_exists( $path ) || @symlink( $file_path, $path );
-		clearstatcache( true, $path );
-		if ( $link || is_link( $path ) || file_exists( $path ) ) {
-			if ( ! is_link( $path ) || realpath( $path ) !== $file_path ) {
-				return false;
-			}
-			$link = true;
+		if ( ! is_link( $path ) && ! file_exists( $path ) ) {
+			@symlink( $file_path, $path );
+			clearstatcache( true, $path );
+		}
+		if ( ! is_link( $path ) ) {
+			return file_exists( $path ) ? false : edd_readfile_chunked( $file_path );
+		}
+		if ( realpath( $path ) !== $file_path ) {
+			return false;
 		}
 
 		// Set a transient to ensure this symlink is not deleted before it can be used
@@ -289,24 +262,16 @@ function edd_deliver_download( $file = '', $redirect = false ) {
 			wp_schedule_single_event( current_time( 'timestamp' ) + 60, 'edd_cleanup_file_symlinks' );
 		}
 
-		if( $link ) {
-			// Send the browser to the file
-			header( 'Location: ' . $url );
-		} else {
-			edd_readfile_chunked( $file_path ?? $file );
-		}
-
-	} elseif ( $redirect && edd_download_url_parts( $file ) ) {
-
-		header( 'Location: ' . $file );
-
-	} else {
-
-		// Read the file and deliver it in chunks
-		edd_readfile_chunked( $file_path ?? $file );
-
+		header( 'Location: ' . $url );
+		return true;
 	}
 
+	if ( $redirect && ! edd_is_absolute_download_path( $file ) ) {
+		header( 'Location: ' . $file );
+		return true;
+	}
+
+	return edd_readfile_chunked( $file_path );
 }
 
 /**
@@ -316,52 +281,60 @@ function edd_deliver_download( $file = '', $redirect = false ) {
  * @param  string $requested_file The file being requested
  * @return bool                   If the file is hosted locally or not
  */
-function edd_is_local_file( $file ) {
-	if ( edd_is_absolute_download_path( $file ) ) {
+function edd_is_local_file( $requested_file ) {
+	if ( edd_is_absolute_download_path( $requested_file ) ) {
 		return true;
 	}
 
-	$url = edd_download_url_parts( $file );
+	$url = edd_download_url_parts( $requested_file );
 	foreach ( array( home_url(), site_url() ) as $base_url ) {
 		$base = edd_download_url_parts( $base_url );
-		if ( $url && $base && strcasecmp( $url['host'], $base['host'] ) === 0 && $url['port'] === $base['port'] ) {
+		if ( $url && $base && $url['authority'] === $base['authority'] ) {
 			return true;
 		}
 	}
-
 	return false;
 }
 
 /**
- * Return a filesystem candidate for a mapped URL, or the original value.
+ * Return a filesystem candidate, an unmapped HTTP(S) URL or false for invalid input.
  */
 function edd_get_local_path_from_url( $url ) {
 	$parts = edd_download_url_parts( $url );
 	if ( ! $parts ) {
-		return $url;
+		return false;
 	}
 
-	foreach ( array_reverse( edd_local_download_mappings() ) as $mapping ) {
-		$suffix = edd_download_url_suffix( $parts, $mapping['baseurl'] );
-		if ( false !== $suffix && edd_is_absolute_download_path( $mapping['basedir'] ) ) {
-			return rtrim( $mapping['basedir'], '/\\' ) . '/' . $suffix;
+	// Legacy aliases locate candidates without extending the allowed directories.
+	$mappings = array_reverse( edd_local_download_mappings() );
+	if ( defined( 'UPLOADS' ) ) {
+		$mappings[] = array( 'baseurl' => site_url() . '/' . trim( UPLOADS, '/' ), 'basedir' => ABSPATH . UPLOADS );
+	}
+	$mappings[] = array( 'baseurl' => content_url(), 'basedir' => WP_CONTENT_DIR );
+
+	foreach ( $mappings as $mapping ) {
+		$base = edd_download_url_parts( $mapping['baseurl'] );
+		if ( ! $base || $base['authority'] !== $parts['authority'] ) {
+			continue;
+		}
+
+		$prefix = rtrim( $base['path'], '/' ) . '/';
+		if ( strpos( $parts['path'], $prefix ) === 0 ) {
+			return rtrim( $mapping['basedir'], '/\\' ) . '/' . substr( $parts['path'], strlen( $prefix ) );
 		}
 	}
 
-	$site_path = edd_download_url_suffix( $parts, site_url() );
-	if ( defined( 'UPLOADS' ) && false !== $site_path && strpos( $site_path, trim( UPLOADS, '/' ) . '/' ) === 0 ) {
-		return ABSPATH . $site_path;
-	}
-
-	$content_path = edd_download_url_suffix( $parts, content_url() );
-	return false === $content_path ? $url : WP_CONTENT_DIR . '/' . $content_path;
+	return $url;
 }
 
 function edd_local_download_mappings() {
 	$uploads = wp_upload_dir( null, false );
-	return apply_filters( 'edd_local_download_mappings', array(
-		array( 'basedir' => $uploads['basedir'], 'baseurl' => $uploads['baseurl'] ),
-	) );
+	$mappings = apply_filters( 'edd_local_download_mappings', array( $uploads ) );
+
+	// Stream wrappers such as s3:// are not local upload directories.
+	return array_filter( $mappings, function ( $mapping ) {
+		return edd_is_absolute_download_path( $mapping['basedir'] ?? '' ) && ! empty( $mapping['baseurl'] );
+	} );
 }
 
 function edd_download_url_parts( $url ) {
@@ -376,28 +349,25 @@ function edd_download_url_parts( $url ) {
 	}
 
 	$path = $parts['path'] ?? '/';
-	$parts['path'] = rawurldecode( $path );
-	if ( preg_match( '~%(?:2f|5c)~i', $path ) || preg_match( '~[\\\\\x00-\x1f\x7f]|(?:^|/)\.\.?(?:/|$)|%(?:25|2e|2f|5c)~i', $parts['path'] ) ) {
+	// Reject encoded separators and ambiguous double encoding before mapping the URL.
+	if ( preg_match( '~%(?:2f|5c)~i', $path ) ) {
 		return false;
 	}
+	$path = rawurldecode( $path );
+	if ( preg_match( '~[\\\\\x00-\x1f\x7f]|%(?:25|2e|2f|5c)~i', $path ) ) {
+		return false;
+	}
+	if ( array_intersect( array( '.', '..' ), explode( '/', $path ) ) ) {
+		return false;
+	}
+	$parts['path'] = $path;
 
 	$default_port = 'https' === $scheme ? 443 : 80;
-	$parts['port'] = isset( $parts['port'] ) && $parts['port'] !== $default_port ? $parts['port'] : null;
+	$parts['authority'] = strtolower( $parts['host'] );
+	if ( isset( $parts['port'] ) && $parts['port'] !== $default_port ) {
+		$parts['authority'] .= ':' . $parts['port'];
+	}
 	return $parts;
-}
-
-function edd_download_url_suffix( $url, $base_url ) {
-	$base = edd_download_url_parts( $base_url );
-	if ( ! $base || strcasecmp( $url['host'], $base['host'] ) !== 0 || $url['port'] !== $base['port'] ) {
-		return false;
-	}
-
-	$prefix = rtrim( $base['path'], '/' );
-	if ( $url['path'] === $prefix ) {
-		return '';
-	}
-
-	return strpos( $url['path'], $prefix . '/' ) === 0 ? substr( $url['path'], strlen( $prefix ) + 1 ) : false;
 }
 
 function edd_is_absolute_download_path( $path ) {
@@ -411,11 +381,9 @@ function edd_is_absolute_download_path( $path ) {
 }
 
 function edd_download_path_is_inside( $path, $root ) {
-	if ( DIRECTORY_SEPARATOR === '\\' ) {
-		$path = wp_normalize_path( $path );
-		$root = wp_normalize_path( $root );
-	}
-	return strpos( $path, rtrim( $root, '/' ) . '/' ) === 0;
+	// Both paths come from realpath() and use the native directory separator.
+	$prefix = rtrim( $root, DIRECTORY_SEPARATOR ) . DIRECTORY_SEPARATOR;
+	return strpos( $path, $prefix ) === 0;
 }
 
 function edd_validate_local_download_path( $path, $directory = false ) {
@@ -425,13 +393,17 @@ function edd_validate_local_download_path( $path, $directory = false ) {
 
 	clearstatcache( true );
 	$path = realpath( $path );
-	if ( ! edd_is_absolute_download_path( $path ) || ! ( $directory ? is_dir( $path ) : is_file( $path ) ) ) {
+	if ( ! edd_is_absolute_download_path( $path ) ) {
+		return false;
+	}
+	$valid = $directory ? is_dir( $path ) : is_file( $path ) && is_readable( $path );
+	if ( ! $valid ) {
 		return false;
 	}
 
 	foreach ( edd_local_download_mappings() as $mapping ) {
-		$root = $mapping['basedir'];
-		if ( edd_is_absolute_download_path( $root ) && ( $root = realpath( $root ) ) && edd_download_path_is_inside( $path, $root ) ) {
+		$root = realpath( $mapping['basedir'] );
+		if ( $root && edd_download_path_is_inside( $path, $root ) ) {
 			return $path;
 		}
 	}
@@ -440,27 +412,30 @@ function edd_validate_local_download_path( $path, $directory = false ) {
 }
 
 /**
- * Return an approved path, null for a web URL, or false on refusal.
+ * Return a canonical upload path, an HTTP(S) URL or false on refusal.
  */
-function edd_resolve_local_download( $file ) {
+function edd_resolve_download_file( $file ) {
+	if ( edd_is_absolute_download_path( $file ) ) {
+		return edd_validate_local_download_path( $file );
+	}
+
 	$path = edd_get_local_path_from_url( $file );
-	if ( $path !== $file || edd_is_absolute_download_path( $file ) ) {
+	if ( false === $path ) {
+		return false;
+	}
+	if ( $path !== $file ) {
 		return edd_validate_local_download_path( $path );
 	}
 
-	$url = edd_download_url_parts( $file );
-	if ( ! $url ) {
-		return false;
+	// Only a WordPress permalink may redirect outside mapped local uploads.
+	if ( edd_is_local_file( $file ) ) {
+		$post_id = url_to_postid( $file );
+		if ( ! $post_id || get_permalink( $post_id ) !== $file ) {
+			return false;
+		}
 	}
 
-	$site_path = edd_download_url_suffix( $url, site_url() );
-	$root = $_SERVER['DOCUMENT_ROOT'] ?? '';
-	if ( ( $site_path && is_file( ABSPATH . $site_path ) ) || ( edd_is_local_file( $file )
-		&& edd_is_absolute_download_path( $root ) && is_file( rtrim( $root, '/\\' ) . $url['path'] ) ) ) {
-		return false;
-	}
-
-	return null;
+	return $file;
 }
 
 /**
@@ -779,27 +754,34 @@ function edd_get_file_ctype( $extension ) {
  * @access   public
  * @param    string  $file      The file
  * @param    boolean $retbytes  Return the bytes of file
- * @return   bool|string        If string, $status || $cnt
+ * @return   bool|int           Status or byte count.
  */
 function edd_readfile_chunked( $file, $retbytes = true ) {
 
-	$file_path = edd_resolve_local_download( $file );
-	if ( false === $file_path || ( null === $file_path && edd_is_local_file( $file ) ) ) {
+	$file = edd_resolve_download_file( $file );
+	if ( false === $file ) {
 		return false;
 	}
-	$file = $file_path ?? $file;
+
+	$local = edd_is_absolute_download_path( $file );
+	if ( ! $local && edd_is_local_file( $file ) ) {
+		return false;
+	}
 
 	$chunksize = 1024 * 1024;
 	$buffer    = '';
 	$cnt       = 0;
 	$handle    = @fopen( $file, 'r' );
 
-	if ( null !== $file_path && ( $size = @filesize( $file ) ) ) {
-		header("Content-Length: " . $size );
-	}
-
 	if ( false === $handle ) {
 		return false;
+	}
+
+	if ( $local ) {
+		$stat = fstat( $handle );
+		if ( $stat ) {
+			header( 'Content-Length: ' . $stat['size'] );
+		}
 	}
 
 	while ( ! @feof( $handle ) ) {
