@@ -305,8 +305,13 @@ function edd_get_local_path_from_url( $url ) {
 		return false;
 	}
 
-	// Legacy aliases locate candidates without extending the allowed directories.
-	$mappings = array_reverse( edd_local_download_mappings() );
+	$uploads  = wp_upload_dir( null, false );
+	$mappings = array();
+	if ( edd_is_absolute_download_path( $uploads['basedir'] ) && ! empty( $uploads['baseurl'] ) ) {
+		$mappings[] = $uploads;
+	}
+
+	// Legacy aliases locate candidates without extending the allowed directory.
 	if ( defined( 'UPLOADS' ) ) {
 		$mappings[] = array( 'baseurl' => site_url() . '/' . trim( UPLOADS, '/' ), 'basedir' => ABSPATH . UPLOADS );
 	}
@@ -325,16 +330,6 @@ function edd_get_local_path_from_url( $url ) {
 	}
 
 	return $url;
-}
-
-function edd_local_download_mappings() {
-	$uploads = wp_upload_dir( null, false );
-	$mappings = apply_filters( 'edd_local_download_mappings', array( $uploads ) );
-
-	// Stream wrappers such as s3:// are not local upload directories.
-	return array_filter( $mappings, function ( $mapping ) {
-		return edd_is_absolute_download_path( $mapping['basedir'] ?? '' ) && ! empty( $mapping['baseurl'] );
-	} );
 }
 
 function edd_download_url_parts( $url ) {
@@ -401,14 +396,13 @@ function edd_validate_local_download_path( $path, $directory = false ) {
 		return false;
 	}
 
-	foreach ( edd_local_download_mappings() as $mapping ) {
-		$root = realpath( $mapping['basedir'] );
-		if ( $root && edd_download_path_is_inside( $path, $root ) ) {
-			return $path;
-		}
+	$uploads = wp_upload_dir( null, false );
+	if ( ! edd_is_absolute_download_path( $uploads['basedir'] ) ) {
+		return false;
 	}
 
-	return false;
+	$root = realpath( $uploads['basedir'] );
+	return $root && edd_download_path_is_inside( $path, $root ) ? $path : false;
 }
 
 /**
