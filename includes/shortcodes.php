@@ -82,15 +82,7 @@ function edd_download_history() {
 	if ( is_user_logged_in() ) {
 		ob_start();
 
-		if( ! edd_user_pending_verification() ) {
-
-			edd_get_template_part( 'history', 'downloads' );
-
-		} else {
-
-			edd_get_template_part( 'account', 'pending' );
-
-		}
+		edd_get_template_part( 'history', 'downloads' );
 
 		return ob_get_clean();
 	}
@@ -108,15 +100,7 @@ add_shortcode( 'download_history', 'edd_download_history' );
 function edd_purchase_history() {
 	ob_start();
 
-	if( ! edd_user_pending_verification() ) {
-
-		edd_get_template_part( 'history', 'purchases' );
-
-	} else {
-
-		edd_get_template_part( 'account', 'pending' );
-
-	}
+	edd_get_template_part( 'history', 'purchases' );
 
 	return ob_get_clean();
 }
@@ -669,15 +653,7 @@ add_shortcode( 'edd_receipt', 'edd_receipt_shortcode' );
 function edd_profile_editor_shortcode( $atts, $content = null ) {
 	ob_start();
 
-	if( ! edd_user_pending_verification() ) {
-
-		edd_get_template_part( 'shortcode', 'profile-editor' );
-
-	} else {
-
-		edd_get_template_part( 'account', 'pending' );
-
-	}
+	edd_get_template_part( 'shortcode', 'profile-editor' );
 
 	$display = ob_get_clean();
 
@@ -698,11 +674,6 @@ add_shortcode( 'edd_profile_editor', 'edd_profile_editor_shortcode' );
 function edd_process_profile_editor_updates( $data ) {
 	// Profile field change request
 	if ( empty( $_POST['edd_profile_editor_submit'] ) && !is_user_logged_in() ) {
-		return false;
-	}
-
-	// Pending users can't edit their profile
-	if ( edd_user_pending_verification() ) {
 		return false;
 	}
 
