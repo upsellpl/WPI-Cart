@@ -500,15 +500,6 @@ function edd_get_purchase_form_user( $valid_data = array() ) {
 	} else if ( is_user_logged_in() ) {
 		// Set the valid user as the logged in collected data
 		$user = $valid_data['logged_in_user'];
-	} else if ( $valid_data['need_user_login'] === true && ! $is_ajax ) {
-		/*
-		 * This is still here for backwards compatibility.
-		 * Use the validated customer data when they click "Purchase" instead of
-		 * submitting the login form.
-		 */
-
-		// Set user
-		$user = $valid_data['login_user_data'];
 	}
 
 	// Check guest checkout
