@@ -898,7 +898,9 @@ function edd_render_disable_button( $post_id ) {
 			) ); ?>
 			<?php _e( 'Disable the automatic output of the purchase button', 'easy-digital-downloads' ); ?>
 		</label>
-	</p>}
+	</p>
+<?php
+}
 add_action( 'edd_meta_box_settings_fields', 'edd_render_disable_button', 30 );
 
 
