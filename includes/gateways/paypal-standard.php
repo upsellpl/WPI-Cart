@@ -81,7 +81,7 @@ function edd_process_paypal_purchase( $purchase_data ) {
 			'shipping'      => '0',
 			'no_note'       => '1',
 			'currency_code' => edd_get_currency(),
-			'charset'       => get_bloginfo( 'charset' ),
+			'charset'       => 'utf-8',
 			'custom'        => $payment,
 			'rm'            => '2',
 			'return'        => $return_url,
